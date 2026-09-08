@@ -162,8 +162,10 @@ const PROVIDER_CHAIN = [
   },
   {
     provider: "groq",
-    model: "llama-3.3-70b-versatile",
-    enabled: () => !!process.env.GROQ_API_KEY
+    // model is decided dynamically per-request (see callGroqWithFallback) -
+    // this label is just what shows up if it's picked before any call runs.
+    model: "auto",
+    enabled: () => GROQ_KEYS.length > 0
   }
 ];
 
@@ -181,16 +183,19 @@ async function callWithFallback(prompt) {
   for (const candidate of candidates) {
     try {
       let rawText;
+      let modelUsed = candidate.model;
       if (candidate.provider === "gemini") {
         rawText = await callGemini(candidate.model, prompt);
       } else if (candidate.provider === "groq") {
-        rawText = await callGroq(candidate.model, prompt);
+        const result = await callGroqWithFallback(prompt);
+        rawText = result.rawText;
+        modelUsed = result.model;
       } else {
         rawText = await callOpenRouter(candidate.model, prompt);
       }
 
       if (rawText) {
-        return { rawText, providerUsed: `${candidate.provider}:${candidate.model}` };
+        return { rawText, providerUsed: `${candidate.provider}:${modelUsed}` };
       }
     } catch (err) {
       lastError = err;
@@ -240,14 +245,14 @@ async function callGemini(model, prompt) {
   }
 }
 
-async function callGroq(model, prompt) {
+async function callGroq(model, prompt, apiKey) {
   const { signal, clear } = withTimeout(PER_ATTEMPT_TIMEOUT_MS);
   try {
     const apiRes = await fetch("https://api.groq.com/openai/v1/chat/completions", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${process.env.GROQ_API_KEY}`
+        "Authorization": `Bearer ${apiKey}`
       },
       body: JSON.stringify({
         model,
@@ -263,7 +268,9 @@ async function callGroq(model, prompt) {
 
     if (!apiRes.ok) {
       const errText = await apiRes.text();
-      throw new Error(`Groq HTTP ${apiRes.status}: ${errText}`);
+      const err = new Error(`Groq HTTP ${apiRes.status}: ${errText}`);
+      err.status = apiRes.status;
+      throw err;
     }
 
     const data = await apiRes.json();
@@ -271,6 +278,184 @@ async function callGroq(model, prompt) {
   } finally {
     clear();
   }
+}
+
+// --- Groq: multiple free-tier keys + auto model discovery -----------------
+// You get 5 free Groq API keys -> put them in GROQ_API_KEY_1 .. GROQ_API_KEY_5
+// (GROQ_API_KEY and a comma-separated GROQ_API_KEYS also work and get folded
+// in). Requests are spread round-robin across all configured keys, and any
+// key that gets rate-limited (HTTP 429) is put on a short cooldown and
+// skipped rather than retried immediately.
+//
+// The model itself is never hardcoded: on each cache refresh we ask Groq's
+// own /models endpoint which models are currently live, rank them against a
+// preference list of known free-tier chat models, and use the best one
+// that's actually active right now. If Groq deprecates/renames/replaces a
+// model, the next request just picks up whatever is live instead of
+// breaking - no code change or redeploy needed.
+function loadGroqKeys() {
+  const keys = [];
+
+  if (process.env.GROQ_API_KEYS) {
+    process.env.GROQ_API_KEYS.split(",")
+      .map((k) => k.trim())
+      .filter(Boolean)
+      .forEach((k) => keys.push(k));
+  }
+
+  for (let i = 1; i <= 5; i++) {
+    const k = process.env[`GROQ_API_KEY_${i}`];
+    if (k && k.trim()) keys.push(k.trim());
+  }
+
+  if (process.env.GROQ_API_KEY && process.env.GROQ_API_KEY.trim()) {
+    keys.push(process.env.GROQ_API_KEY.trim());
+  }
+
+  return [...new Set(keys)]; // de-dupe in case the same key was set twice
+}
+
+const GROQ_KEYS = loadGroqKeys();
+
+let groqKeyCursor = 0;
+const groqKeyCooldownUntil = new Map(); // apiKey -> timestamp (ms) to skip until
+
+// Returns all configured keys ordered starting from the round-robin cursor,
+// with any key currently in cooldown pushed to the back (tried last, not
+// excluded outright, in case every key is rate-limited at once).
+function orderedGroqKeys() {
+  const now = Date.now();
+  const rotated = GROQ_KEYS.map((_, i) => GROQ_KEYS[(groqKeyCursor + i) % GROQ_KEYS.length]);
+  const fresh = rotated.filter((k) => (groqKeyCooldownUntil.get(k) || 0) <= now);
+  const cooling = rotated.filter((k) => (groqKeyCooldownUntil.get(k) || 0) > now);
+  return [...fresh, ...cooling];
+}
+
+// Known free-tier Groq chat models, best/most-capable first. This is only a
+// preference ranking, not a hard requirement - whatever Groq reports as
+// live wins; this list just decides the order to prefer them in.
+const GROQ_MODEL_PRIORITY = [
+  "llama-3.3-70b-versatile",
+  "meta-llama/llama-4-maverick-17b-128e-instruct",
+  "meta-llama/llama-4-scout-17b-16e-instruct",
+  "llama-3.1-70b-versatile",
+  "llama-3.3-70b-specdec",
+  "llama-3.1-8b-instant",
+  "gemma2-9b-it",
+  "mixtral-8x7b-32768"
+];
+
+let groqModelCache = { models: null, fetchedAt: 0 };
+const GROQ_MODEL_CACHE_MS = 10 * 60 * 1000; // re-check Groq's live model list every 10 min
+
+async function fetchGroqModelIds(apiKey) {
+  const { signal, clear } = withTimeout(PER_ATTEMPT_TIMEOUT_MS);
+  try {
+    const res = await fetch("https://api.groq.com/openai/v1/models", {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal
+    });
+    if (!res.ok) throw new Error(`Groq /models HTTP ${res.status}`);
+    const data = await res.json();
+    return (data?.data || [])
+      .filter((m) => m.active !== false)
+      .map((m) => m.id);
+  } finally {
+    clear();
+  }
+}
+
+// Builds the ordered list of model ids to try this request: known-good
+// models that are currently live, in preference order, followed by any
+// other live chat-looking models Groq offers that aren't on our radar yet.
+// Falls back to the static priority list untouched if Groq's /models
+// endpoint can't be reached with any available key.
+async function getGroqModelOrder(keysToTry, forceRefresh) {
+  const now = Date.now();
+  if (!forceRefresh && groqModelCache.models && now - groqModelCache.fetchedAt < GROQ_MODEL_CACHE_MS) {
+    return groqModelCache.models;
+  }
+
+  for (const key of keysToTry) {
+    try {
+      const liveIds = await fetchGroqModelIds(key);
+      if (liveIds.length) {
+        const liveSet = new Set(liveIds);
+        const ordered = [
+          ...GROQ_MODEL_PRIORITY.filter((m) => liveSet.has(m)),
+          ...liveIds.filter((m) => !GROQ_MODEL_PRIORITY.includes(m) && /llama|gemma|mixtral|qwen/i.test(m))
+        ];
+        if (ordered.length) {
+          groqModelCache = { models: ordered, fetchedAt: now };
+          return ordered;
+        }
+      }
+    } catch (err) {
+      console.error(`Groq model discovery failed with a key - ${err.message}`);
+      // try the next key
+    }
+  }
+
+  return GROQ_MODEL_PRIORITY; // couldn't reach Groq at all - use the static fallback
+}
+
+function isRateLimitError(message) {
+  return /HTTP 429|rate.?limit/i.test(message || "");
+}
+
+function isModelUnavailableError(message) {
+  return /HTTP 400|HTTP 404|decommission|does not exist|model_not_found|invalid model/i.test(message || "");
+}
+
+// Tries live models in preference order, and within each model rotates
+// through every configured Groq key, so a single request can survive both
+// "this key is rate-limited" and "this model just got retired" without any
+// manual intervention.
+async function callGroqWithFallback(prompt) {
+  if (GROQ_KEYS.length === 0) {
+    throw new Error("No Groq API keys configured (GROQ_API_KEY_1..GROQ_API_KEY_5 / GROQ_API_KEY).");
+  }
+
+  const keysToTry = orderedGroqKeys();
+  let modelOrder = await getGroqModelOrder(keysToTry, false);
+
+  let lastError = null;
+  const deadModels = new Set();
+
+  for (let m = 0; m < modelOrder.length; m++) {
+    const model = modelOrder[m];
+    if (deadModels.has(model)) continue;
+
+    for (const apiKey of keysToTry) {
+      if ((groqKeyCooldownUntil.get(apiKey) || 0) > Date.now() && keysToTry.some((k) => (groqKeyCooldownUntil.get(k) || 0) <= Date.now())) {
+        continue; // skip a cooling-down key while a fresh one is still available
+      }
+
+      try {
+        const text = await callGroq(model, prompt, apiKey);
+        if (text) {
+          // Next request starts from the following key so load spreads
+          // evenly across all 5 free-tier keys instead of hammering #1.
+          groqKeyCursor = (GROQ_KEYS.indexOf(apiKey) + 1) % GROQ_KEYS.length;
+          return { rawText: text, model };
+        }
+      } catch (err) {
+        lastError = err;
+        console.error(`Groq ${model} via key ...${apiKey.slice(-4)} failed - ${err.message}`);
+
+        if (isRateLimitError(err.message)) {
+          groqKeyCooldownUntil.set(apiKey, Date.now() + 60000); // free tier resets fast; 60s cooldown
+        } else if (isModelUnavailableError(err.message)) {
+          deadModels.add(model);
+          groqModelCache = { models: null, fetchedAt: 0 }; // force a fresh model list next time
+          modelOrder = await getGroqModelOrder(keysToTry, true);
+          break; // this model is dead - stop burning keys on it, move to the next model
+        }
+      }
+    }
+  }
+
+  throw lastError || new Error("All Groq keys/models failed.");
 }
 
 async function callOpenRouter(model, prompt) {

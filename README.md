@@ -50,7 +50,7 @@ built React frontend, so you only need one host, one URL, and no CORS setup.
 4. Add environment variables (Settings → Environment) — same names as in `backend/.env.example`:
    - `GEMINI_API_KEY`
    - `OPENROUTER_API_KEY`
-   - `GROQ_API_KEY`
+   - `GROQ_API_KEY_1` through `GROQ_API_KEY_5` (up to 5 free Groq keys — see below)
    - (`PORT` — leave unset, Render sets this automatically)
 5. Deploy. Render gives you a public URL like `https://your-app.onrender.com` — that's your whole app, frontend and API together.
 
@@ -71,6 +71,22 @@ the backend serves the built frontend from the same origin. `VITE_API_BASE` is
 only there for the rare case you want frontend and backend on two different
 hosts; if so, set it to your backend's URL before running `npm run build` in
 `frontend/`.
+
+## Groq: multiple keys + auto model updates
+Groq's free tier is generous but rate-limited per key/model, so this app can
+use up to **5 Groq API keys at once**:
+- Set `GROQ_API_KEY_1` .. `GROQ_API_KEY_5` (any subset is fine — leave the
+  rest blank if you only have 2 or 3).
+- Requests are spread round-robin across whichever keys are configured. If
+  one key gets rate-limited (HTTP 429), it's put on a short cooldown and the
+  next key is used instead — the request doesn't fail just because one key
+  is temporarily maxed out.
+- The **model is never hardcoded**. Every ~10 minutes (and instantly if a
+  model call fails because it's been retired), the backend asks Groq's own
+  `/models` endpoint which models are currently live and picks the best
+  available free-tier chat model automatically. If Groq renames, retires, or
+  swaps out its free model, the app just follows along on the next request —
+  no code change or redeploy needed.
 
 ## Notes
 - API keys live only on the backend — never exposed to the browser.
